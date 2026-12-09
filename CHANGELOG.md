@@ -1,3 +1,38 @@
+# What's new in v2.1 — all-protocol mode
+
+Until now only TCP went through the VPS. UDP (games, calls, QUIC), ping and
+everything else left straight from your home line, showing your home IP.
+
+- **Every protocol now exits at the VPS** (on by default; it's the new
+  "Send ALL traffic through the VPS?" question). Websites, game servers,
+  call services and ping all see the VPS's IP.
+- **UDP gets combined bandwidth too.** Each line gets its own WireGuard
+  tunnel to the VPS. Separate flows are shared out over all lines in
+  proportion to the speeds you enter, so many flows together use every
+  line. One single UDP flow stays on one line; TCP still spreads even a
+  single download over all lines.
+- **Dead tunnels are dropped within seconds.** The watchdog now also pings
+  through every tunnel and stops sending flows into one that stops
+  answering. Flows stuck on it are reset so they restart on a working one.
+- **Kill switch.** If the VPS can't be reached, the LAN goes offline instead
+  of quietly falling back to your home IP.
+- **Nothing extra to copy.** The tunnel keys are derived from the password
+  you already paste into `router.sh`.
+- **Safe upgrade.** If the router can't reach the tunnels right after setup
+  (VPS not updated yet, ports closed), it says so and offers to turn the mode
+  off so your LAN doesn't lose UDP and DNS. With `--yes` it does that
+  automatically.
+- **`mptcp-router status`** shows each tunnel's ping, last handshake, traffic
+  and share of flows.
+- **DNS through the tunnel is automatic** in this mode (the separate option
+  is only asked when the mode is off).
+
+**To upgrade:** run `sudo bash vps.sh` on the VPS first (keep the password,
+answer yes to the all-protocol tunnel, open UDP 51820–51827 if your provider
+has a firewall panel), then `sudo bash router.sh` on the router.
+
+---
+
 # What's new in v2
 
 The 4 old scripts are now 2, and they're faster, more reliable and easier to

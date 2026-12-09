@@ -6,18 +6,19 @@
 #  Usage:   sudo bash vps.sh          asks a few questions (Enter = [default])
 #           sudo bash vps.sh --yes    re-run with the saved answers
 #
-#  Installs ssserver, configures it for MPTCP, applies kernel + NIC tuning and
-#  makes all of it survive reboots. Safe to re-run: the password is kept
-#  unless you ask for a new one (a new one means re-running router.sh too).
+#  Installs ssserver (TCP, bonded over MPTCP) and the all-protocol WireGuard
+#  tunnels (UDP, ping, everything else), applies kernel + NIC tuning and makes
+#  all of it survive reboots. Safe to re-run: the password is kept unless you
+#  ask for a new one (a new one means re-running router.sh too).
 #
 #  What it leaves on the machine:
 #    /usr/local/sbin/mptcp-vps       copy of this script; `mptcp-vps apply`
-#                                    re-applies the runtime tuning
+#                                    re-applies tunnels, NAT and tuning
 #    /etc/mptcp/vps.conf             your answers
 #    /etc/shadowsocks-rust/config.json
 #    /etc/sysctl.d/90-mptcp.conf     kernel tuning
-#    ssserver-mptcp.service          the tunnel server
-#    mptcp-tune.service              re-applies NIC/MPTCP tuning at boot
+#    ssserver-mptcp.service          the TCP tunnel server
+#    mptcp-tune.service              re-applies tunnels/NAT/tuning at boot
 ###############################################################################
 
 set -euo pipefail
@@ -28,9 +29,15 @@ SYSCTL_CONF=/etc/sysctl.d/90-mptcp.conf
 SELF_DST=/usr/local/sbin/mptcp-vps
 SS_FALLBACK_VERSION=1.25.0
 SS_METHODS=(2022-blake3-aes-128-gcm 2022-blake3-aes-256-gcm 2022-blake3-chacha20-poly1305)
+# All-protocol tunnels: one WireGuard interface per possible line (MPTCP's max
+# is 8), tunnel i = wgm<i> on UDP port base+i, addresses WG_NET.(4i+1|4i+2)/30.
+# Must match router.sh.
+WG_TUNNELS=8
+WG_NET=172.31.250
 
 # Saved settings (filled from $CONF when it exists)
 VPS_INTERFACE="" SS_PORT="" SS_METHOD="" MPTCP_SUBFLOW_LIMIT=""
+WG_ENABLE="" WG_PORT_BASE=""
 SS_PASSWORD=""
 ASSUME_YES=0
 
@@ -47,6 +54,7 @@ log()    { echo -e "${GREEN}[✓]${NC} $*"; }
 warn()   { echo -e "${YELLOW}[!]${NC} $*"; }
 err()    { echo -e "${RED}[✗]${NC} $*" >&2; }
 banner() { echo -e "\n${CYAN}${BOLD}═══ $* ═══${NC}\n"; }
+hint()   { (( ASSUME_YES )) || echo -e "${DIM}$*${NC}" >/dev/tty; }
 trim()   { local s=$1; s=${s#"${s%%[![:space:]]*}"}; echo "${s%"${s##*[![:space:]]}"}"; }
 
 # ask VAR "question" "default" [validator] [label shown instead of the default]
@@ -87,6 +95,7 @@ is_port()   { [[ $1 =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )) && 
 is_iface()  { [[ -n $1 && -e /sys/class/net/$1 ]] && return 0; warn "No such network interface: $1 (list them with: ip -brief link)"; return 1; }
 is_method() { local m; for m in "${SS_METHODS[@]}"; do [[ $1 == "$m" ]] && return 0; done; warn "Pick one of: ${SS_METHODS[*]}"; return 1; }
 is_limit()  { [[ $1 =~ ^[1-8]$ ]] && return 0; warn "Pick a number from 1 to 8 (kernel maximum is 8)"; return 1; }
+is_wg_base() { is_port "$1" && (( 10#$1 + 7 <= 65535 )) && return 0; warn "Needs 8 free ports in a row below 65536"; return 1; }
 
 ###############################################################################
 # Small helpers
@@ -111,8 +120,8 @@ save_conf() {
     install -d -m 700 /etc/mptcp
     {
         echo "# Saved by vps.sh. Re-run 'sudo bash vps.sh --yes' after editing."
-        printf 'VPS_INTERFACE=%q\nSS_PORT=%q\nSS_METHOD=%q\nMPTCP_SUBFLOW_LIMIT=%q\n' \
-            "$VPS_INTERFACE" "$SS_PORT" "$SS_METHOD" "$MPTCP_SUBFLOW_LIMIT"
+        printf 'VPS_INTERFACE=%q\nSS_PORT=%q\nSS_METHOD=%q\nMPTCP_SUBFLOW_LIMIT=%q\nWG_ENABLE=%q\nWG_PORT_BASE=%q\n' \
+            "$VPS_INTERFACE" "$SS_PORT" "$SS_METHOD" "$MPTCP_SUBFLOW_LIMIT" "$WG_ENABLE" "$WG_PORT_BASE"
     } > "$CONF.tmp"
     chmod 600 "$CONF.tmp"; mv "$CONF.tmp" "$CONF"
 }
@@ -243,9 +252,113 @@ renice_ksoftirqd() {
     for p in $(pgrep ksoftirqd 2>/dev/null); do renice -n -5 -p "$p" >/dev/null 2>&1; done
 }
 
-ensure_rule() { # table chain rule...
-    local t=$1 c=$2; shift 2
-    iptables -t "$t" -C "$c" "$@" 2>/dev/null || iptables -t "$t" -A "$c" "$@"
+# WireGuard keys are derived from the tunnel password (labels: vps, router,
+# psk), so the router needs nothing beyond the password it already has.
+# Must match router.sh.
+wg_derive() { printf '%s' "mptcp-wg/$1/$2" | openssl dgst -sha256 -binary | base64; }
+
+ensure_jump() { # table chain target
+    iptables -t "$1" -C "$2" -j "$3" 2>/dev/null || iptables -t "$1" -I "$2" 1 -j "$3"
+}
+
+# Delete rules in a built-in chain whose `-S` line contains every pattern
+del_matching() {
+    local t=$1 c=$2 line p ok
+    local -a args
+    shift 2
+    while IFS= read -r line; do
+        ok=1
+        for p in "$@"; do [[ $line == *"$p"* ]] || ok=0; done
+        (( ok )) || continue
+        read -ra args <<<"${line/#-A /-D }"
+        iptables -t "$t" "${args[@]}" 2>/dev/null
+    done < <(iptables -t "$t" -S "$c" 2>/dev/null | grep '^-A ')
+}
+
+# Own chains, replaced atomically; nothing else in the built-in chains is touched
+apply_firewall() { # dev ss_port wg_on wg_port_base
+    local dev=$1 port=$2 wg=$3 base=$4 last=$(( $4 + WG_TUNNELS - 1 )) r
+    r="*raw
+:MPTCP_RAW_PRE - [0:0]
+:MPTCP_RAW_OUT - [0:0]
+-A MPTCP_RAW_PRE -p tcp --dport ${port} -j NOTRACK
+-A MPTCP_RAW_OUT -p tcp --sport ${port} -j NOTRACK
+"
+    if (( wg )); then
+        # The tunnels' own UDP packets skip conntrack too
+        r+="-A MPTCP_RAW_PRE -p udp --dport ${base}:${last} -j NOTRACK
+-A MPTCP_RAW_OUT -p udp --sport ${base}:${last} -j NOTRACK
+"
+    fi
+    r+="COMMIT
+*nat
+:MPTCP_VPS_NAT - [0:0]
+"
+    if (( wg )); then
+        r+="-A MPTCP_VPS_NAT -s ${WG_NET}.0/24 -o ${dev} -j MASQUERADE
+"
+    fi
+    r+="COMMIT
+*filter
+:MPTCP_VPS_FWD - [0:0]
+"
+    if (( wg )); then
+        r+="-A MPTCP_VPS_FWD -i wgm+ -o ${dev} -j ACCEPT
+-A MPTCP_VPS_FWD -i ${dev} -o wgm+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+"
+    fi
+    r+="COMMIT
+"
+    if iptables-restore --noflush <<<"$r"; then
+        ensure_jump raw PREROUTING MPTCP_RAW_PRE
+        ensure_jump raw OUTPUT MPTCP_RAW_OUT
+        ensure_jump nat POSTROUTING MPTCP_VPS_NAT
+        ensure_jump filter FORWARD MPTCP_VPS_FWD
+    else
+        err "iptables-restore failed — firewall rules not applied"
+    fi
+    # Earlier versions put the NOTRACK rules straight into the built-in chains
+    del_matching raw PREROUTING "--dport ${port} " "NOTRACK"
+    del_matching raw OUTPUT "--sport ${port} " "NOTRACK"
+    del_matching raw PREROUTING "--dport ${port} " "--notrack"
+    del_matching raw OUTPUT "--sport ${port} " "--notrack"
+}
+
+# All-protocol tunnels: router's line i talks to wgm<i> here
+apply_wg() { # wg_on port_base
+    local on=$1 base=$2 i dev pw vpriv rpub psk p
+    if (( ! on )); then
+        for (( i = 0; i < WG_TUNNELS; i++ )); do ip link del "wgm$i" 2>/dev/null; done
+        return 0
+    fi
+    pw=$(jq -r '.password // empty' "$SS_CONF" 2>/dev/null)
+    if [[ -z $pw ]]; then warn "All-protocol tunnel: no password in ${SS_CONF} yet"; return 0; fi
+    if ! command -v wg >/dev/null; then warn "All-protocol tunnel: wireguard-tools missing"; return 0; fi
+    modprobe -q wireguard 2>/dev/null
+    vpriv=$(wg_derive vps "$pw")
+    rpub=$(wg pubkey <<<"$(wg_derive router "$pw")")
+    psk=$(wg_derive psk "$pw")
+    for (( i = 0; i < WG_TUNNELS; i++ )); do
+        dev=wgm$i
+        if ! ip link show "$dev" >/dev/null 2>&1 && ! ip link add "$dev" type wireguard 2>/dev/null; then
+            warn "All-protocol tunnel: can't create WireGuard interfaces (kernel module missing?)"
+            return 0
+        fi
+        # A changed password means a new router key: drop the old peer
+        for p in $(wg show "$dev" peers 2>/dev/null); do
+            [[ $p == "$rpub" ]] || wg set "$dev" peer "$p" remove
+        done
+        # The router NATs each flow to its tunnel's address; accepting the whole
+        # /24 on every tunnel lets a flow keep working if the router's balancer
+        # moves it to another line
+        wg set "$dev" listen-port $(( base + i )) private-key <(echo "$vpriv") \
+            peer "$rpub" preshared-key <(echo "$psk") allowed-ips "${WG_NET}.0/24"
+        ip addr replace "${WG_NET}.$(( 4 * i + 1 ))/30" dev "$dev"
+        ip link set "$dev" mtu 1420 up
+        echo 2 > "/proc/sys/net/ipv4/conf/$dev/rp_filter"
+    done
+    sysctl -qw net.ipv4.ip_forward=1 >/dev/null
+    log "All-protocol tunnel: WireGuard wgm0-wgm$(( WG_TUNNELS - 1 )) on UDP ${base}-$(( base + WG_TUNNELS - 1 )), NAT via the VPS address"
 }
 
 apply_sysctl_file() {
@@ -284,6 +397,7 @@ cmd_apply() {
     set +e +o pipefail
     load_conf || warn "No $CONF yet — using defaults"
     local dev=${VPS_INTERFACE:-} lim=${MPTCP_SUBFLOW_LIMIT:-8} port=${SS_PORT:-8389}
+    local wg_on=${WG_ENABLE:-1} wg_base=${WG_PORT_BASE:-51820}
     [[ -n $dev && -e /sys/class/net/$dev ]] || dev=$(default_iface)
     (( lim > 8 )) && lim=8
 
@@ -298,9 +412,8 @@ cmd_apply() {
     echo 32768 > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null
     if [[ -n $dev ]]; then tune_nic "$dev"; else warn "No interface to tune"; fi
 
-    # Tunnel packets skip conntrack (less CPU per packet)
-    ensure_rule raw PREROUTING -p tcp --dport "$port" -j NOTRACK
-    ensure_rule raw OUTPUT -p tcp --sport "$port" -j NOTRACK
+    apply_wg "$wg_on" "$wg_base"
+    apply_firewall "$dev" "$port" "$wg_on" "$wg_base"
 
     renice_ksoftirqd
     return 0
@@ -317,13 +430,19 @@ configure() {
     ask VPS_INTERFACE "Internet-facing network interface" "${VPS_INTERFACE:-$detected}" is_iface
     ask SS_PORT "Tunnel port (TCP + UDP)" "${SS_PORT:-8389}" is_port
     SS_PORT=$(( 10#$SS_PORT ))
-    ask_yn adv "Change advanced settings (cipher, MPTCP subflow limit)?" 0
+    WG_PORT_BASE=${WG_PORT_BASE:-51820}
+    hint "\nAll-protocol tunnel: lets the router send UDP, ping and everything else through"
+    hint "this VPS too (WireGuard, UDP ports ${WG_PORT_BASE}-$(( WG_PORT_BASE + WG_TUNNELS - 1 )); open them in your provider's firewall)."
+    ask_yn WG_ENABLE "Enable the all-protocol tunnel?" "${WG_ENABLE:-1}"
+    ask_yn adv "Change advanced settings (cipher, MPTCP subflow limit, WireGuard ports)?" 0
     if (( adv )); then
         ask SS_METHOD "Cipher (${SS_METHODS[*]})" "${SS_METHOD:-${SS_METHODS[0]}}" is_method
         ask MPTCP_SUBFLOW_LIMIT "Max extra subflows per connection (1-8)" "${MPTCP_SUBFLOW_LIMIT:-8}" is_limit
+        ask WG_PORT_BASE "First WireGuard port (8 in a row; same on the router)" "$WG_PORT_BASE" is_wg_base
     fi
     SS_METHOD=${SS_METHOD:-${SS_METHODS[0]}}
     MPTCP_SUBFLOW_LIMIT=${MPTCP_SUBFLOW_LIMIT:-8}
+    WG_PORT_BASE=$(( 10#$WG_PORT_BASE ))
 
     # Password: keep the existing one when it still fits the cipher
     local keylen=32 old_pw="" keep=1
@@ -350,9 +469,14 @@ write_sysctl() {
     # The old fixed 2 GiB max was all of the RAM on a 2 GB VPS.
     tcp_mem="$(( mem_pages / 16 )) $(( mem_pages / 8 )) $(( mem_pages / 4 ))"
 
+    local fwd="# (no forwarding: the all-protocol tunnel is off)"
+    (( WG_ENABLE )) && fwd="# The all-protocol tunnel forwards + NATs the router's traffic
+net.ipv4.ip_forward=1"
+
     cat > "$SYSCTL_CONF" <<EOF
 # Written by vps.sh — re-running the script rewrites this file.
 net.mptcp.enabled=1
+${fwd}
 
 # ── Buffers: 64 MiB per socket covers ~5 Gbit/s at 100 ms ──
 net.core.rmem_max=67108864
@@ -499,12 +623,20 @@ cleanup_legacy() {
 setup_firewall() {
     if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
         local p
+        local i
         ufw allow "${SS_PORT}/tcp" >/dev/null
         ufw allow "${SS_PORT}/udp" >/dev/null
         for p in $(ss -Htlnp 2>/dev/null | awk '/"sshd"/ {n = split($4, a, ":"); print a[n]}' | sort -u); do
             ufw allow "${p}/tcp" >/dev/null
         done
-        log "UFW: allowed ${SS_PORT}/tcp+udp and SSH"
+        if (( WG_ENABLE )); then
+            ufw allow "${WG_PORT_BASE}:$(( WG_PORT_BASE + WG_TUNNELS - 1 ))/udp" >/dev/null
+            # Forwarding stays allowed even if a ufw reload drops our own chain
+            for (( i = 0; i < WG_TUNNELS; i++ )); do
+                ufw route allow in on "wgm$i" out "$VPS_INTERFACE" >/dev/null
+            done
+        fi
+        log "UFW: allowed ${SS_PORT}/tcp+udp, SSH$( (( WG_ENABLE )) && echo ", WireGuard ${WG_PORT_BASE}-$(( WG_PORT_BASE + WG_TUNNELS - 1 ))/udp + forwarding")"
     fi
     if command -v netfilter-persistent >/dev/null; then
         netfilter-persistent save >/dev/null 2>&1 && log "iptables rules saved (netfilter-persistent)"
@@ -519,6 +651,11 @@ show_summary() {
     banner "Verification"
     echo -e "${BOLD}MPTCP limits:${NC}  $(ip mptcp limits show 2>/dev/null | tr '\n' ' ')"
     echo -e "${BOLD}ssserver:${NC}      $(systemctl is-active ssserver-mptcp)   fast_open=${fo}"
+    if (( WG_ENABLE )); then
+        echo -e "${BOLD}All-protocol:${NC}  $(ip -o link show type wireguard 2>/dev/null | grep -c ': wgm') WireGuard tunnels, UDP ${WG_PORT_BASE}-$(( WG_PORT_BASE + WG_TUNNELS - 1 ))"
+    else
+        echo -e "${BOLD}All-protocol:${NC}  off"
+    fi
     echo -e "${BOLD}Key sysctls:${NC}"
     local k
     for k in net.ipv4.tcp_congestion_control net.ipv4.tcp_reordering net.core.busy_poll \
@@ -532,6 +669,9 @@ show_summary() {
     echo -e "${BOLD}│${NC}  Port:        ${CYAN}${SS_PORT}${NC}"
     echo -e "${BOLD}│${NC}  Cipher:      ${CYAN}${SS_METHOD}${NC}"
     echo -e "${BOLD}│${NC}  Password:    ${CYAN}${SS_PASSWORD}${NC}"
+    if (( WG_ENABLE )); then
+        echo -e "${BOLD}│${NC}  All-protocol: ${CYAN}UDP ${WG_PORT_BASE}-$(( WG_PORT_BASE + WG_TUNNELS - 1 ))${NC} (open these + ${SS_PORT}/tcp in your provider's firewall)"
+    fi
     echo -e "${BOLD}│${NC}"
     echo -e "${BOLD}│${NC}  ${YELLOW}Next, on the home router:${NC} ${CYAN}sudo bash router.sh${NC}"
     echo -e "${BOLD}│${NC}  It asks for the VPS address, the port and this password."
@@ -555,7 +695,7 @@ cmd_install() {
     save_conf
 
     banner "Packages"
-    install_pkgs iproute2 curl jq openssl iptables iptables-persistent xz-utils ethtool sysstat iperf3
+    install_pkgs iproute2 curl jq openssl iptables iptables-persistent xz-utils ethtool sysstat iperf3 wireguard-tools
 
     banner "shadowsocks-rust"
     if [[ -x /usr/local/bin/ssserver ]] && /usr/local/bin/ssserver --version &>/dev/null; then

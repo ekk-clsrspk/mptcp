@@ -10,6 +10,11 @@
 #  One script does install, configuration, speed tuning and line failover,
 #  and makes all of it survive reboots. Safe to re-run.
 #
+#  TCP rides the MPTCP tunnel (one download uses every line at once). In
+#  all-protocol mode everything else (UDP, ping, ...) rides one WireGuard
+#  tunnel per line, flows spread by line speed, so every device shows the
+#  VPS's IP for every protocol.
+#
 #  What it leaves on the machine:
 #    /usr/local/sbin/mptcp-router    copy of this script:
 #        mptcp-router apply            re-apply routing, firewall and tuning
@@ -35,7 +40,12 @@ SS_METHODS=(2022-blake3-aes-128-gcm 2022-blake3-aes-256-gcm 2022-blake3-chacha20
 BYPASS_SET=ss-bypass
 IFB_DEV=ifb-mptcp
 RULE_PRIO_MAIN=32000     # main table, default routes ignored
-RULE_PRIO_ACTIVE=32001   # then the failover table (healthy lines only)
+RULE_PRIO_LAN=32001      # all-protocol mode: LAN traffic → WireGuard tunnels
+RULE_PRIO_ACTIVE=32002   # then the failover table (healthy lines only)
+# All-protocol tunnels (must match vps.sh): tunnel i = wgm<i>, UDP port
+# base+i, addresses WG_NET.(4i+1 VPS | 4i+2 router)/30, firewall mark below
+WG_NET=172.31.250
+WG_MARK_BASE=19792       # 0x4d50; tunnel i's own packets carry mark base+i
 # Never tunneled: private, CGNAT, link-local, loopback, multicast, reserved
 PRIVATE_NETS=(0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16
               172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4)
@@ -46,6 +56,7 @@ LAN_IF="" LAN_IP="" LAN_SUBNET=""
 WAN_INTERFACES=() WAN_IPS=() WAN_GATEWAYS=() WAN_SUBNETS=()
 REDIR_PORT="" DNS_PORT="" DNS_UPSTREAM="" RT_TABLE_START="" RT_TABLE_ACTIVE=""
 BLOCK_QUIC="" BLOCK_IPV6="" DNS_VIA_TUNNEL="" CAKE_WAN1=""
+ALL_VIA_VPS="" WG_PORT_BASE="" RT_TABLE_WG="" WAN_SPEEDS=()
 ARG_PASSWORD=""
 ASSUME_YES=0
 
@@ -117,6 +128,8 @@ is_port()   { [[ $1 =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )) && 
 is_iface()  { [[ -n $1 && -e /sys/class/net/$1 ]] && return 0; warn "No such network interface: $1 (list them with: ip -brief link)"; return 1; }
 is_method() { local m; for m in "${SS_METHODS[@]}"; do [[ $1 == "$m" ]] && return 0; done; warn "Pick one of: ${SS_METHODS[*]}"; return 1; }
 is_table()  { [[ $1 =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 252 )) && return 0; warn "Pick a table number from 1 to 252"; return 1; }
+is_speed()  { [[ $1 =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 1000000 )) && return 0; warn "Enter a speed in Mbit/s, e.g. 1000"; return 1; }
+is_wg_base() { is_port "$1" && (( 10#$1 + 7 <= 65535 )) && return 0; warn "Needs 8 free ports in a row below 65536"; return 1; }
 is_cake()   { [[ $1 == off || $1 =~ ^[1-9][0-9]*/[1-9][0-9]*$ ]] && return 0; warn "Enter DOWN/UP in Mbit/s (e.g. 1000/500) or 'off'"; return 1; }
 is_wan_list() {
     local -a l; local d seen=" "
@@ -201,6 +214,9 @@ conf_defaults() {
     BLOCK_IPV6=${BLOCK_IPV6:-1}
     DNS_VIA_TUNNEL=${DNS_VIA_TUNNEL:-0}
     CAKE_WAN1=${CAKE_WAN1:-off}
+    ALL_VIA_VPS=${ALL_VIA_VPS:-1}
+    WG_PORT_BASE=${WG_PORT_BASE:-51820}
+    RT_TABLE_WG=${RT_TABLE_WG:-99}
 }
 
 print_array() { local name=$1; shift; printf '%s=(' "$name"; printf ' %q' "$@"; printf ' )\n'; }
@@ -213,13 +229,14 @@ save_conf() {
         echo "# (port, password, cipher or DNS changes: sudo bash router.sh --yes)"
         for v in VPS_IP SS_PORT SS_METHOD LAN_IF LAN_IP LAN_SUBNET REDIR_PORT DNS_PORT \
                  DNS_UPSTREAM RT_TABLE_START RT_TABLE_ACTIVE BLOCK_QUIC BLOCK_IPV6 \
-                 DNS_VIA_TUNNEL CAKE_WAN1; do
+                 DNS_VIA_TUNNEL CAKE_WAN1 ALL_VIA_VPS WG_PORT_BASE RT_TABLE_WG; do
             printf '%s=%q\n' "$v" "${!v}"
         done
         print_array WAN_INTERFACES "${WAN_INTERFACES[@]}"
         print_array WAN_IPS "${WAN_IPS[@]}"
         print_array WAN_GATEWAYS "${WAN_GATEWAYS[@]}"
         print_array WAN_SUBNETS "${WAN_SUBNETS[@]}"
+        print_array WAN_SPEEDS "${WAN_SPEEDS[@]}"
     } > "$CONF.tmp"
     chmod 600 "$CONF.tmp"; mv "$CONF.tmp" "$CONF"
 }
@@ -381,6 +398,72 @@ check_steal() {
 }
 
 ###############################################################################
+# All-protocol tunnels
+###############################################################################
+# WireGuard keys are derived from the tunnel password (labels: vps, router,
+# psk), so nothing beyond the password has to be copied. Must match vps.sh.
+wg_derive() { printf '%s' "mptcp-wg/$1/$2" | openssl dgst -sha256 -binary | base64; }
+
+# Share of new flows for tunnel i (1-100), from the line speeds
+wg_weight() {
+    local i=$1 s max=1
+    for s in "${WAN_SPEEDS[@]}"; do (( s > max )) && max=$s; done
+    s=${WAN_SPEEDS[i]:-$max}
+    s=$(( s * 100 / max ))
+    echo $(( s < 1 ? 1 : s ))
+}
+
+# Point the tunnel table's default route at the given tunnels. Each new flow
+# is hashed (addresses + ports) to one of them, weighted by line speed.
+wg_set_default() {
+    local i
+    local -a nh=()
+    for i in "$@"; do nh+=(nexthop dev "wgm$i" weight "$(wg_weight "$i")"); done
+    (( ${#nh[@]} )) || return 0
+    ip route replace default table "$RT_TABLE_WG" "${nh[@]}" 2>/dev/null
+}
+
+apply_wireguard() {
+    local i dev pw rpriv vpub psk p wmtu mtu
+    # Remove tunnels that are no longer wanted
+    for dev in $(ip -o link show type wireguard 2>/dev/null | awk -F': ' '{sub(/@.*/, "", $2); print $2}' | grep '^wgm[0-9]$'); do
+        i=${dev#wgm}
+        if (( ! ALL_VIA_VPS || i >= ${#WAN_IPS[@]} )); then ip link del "$dev" 2>/dev/null; fi
+    done
+    (( ALL_VIA_VPS )) || return 0
+
+    pw=$(jq -r '.password // empty' "$SS_CONF" 2>/dev/null)
+    if [[ -z $pw ]]; then warn "All-protocol: no password in ${SS_CONF}"; return 0; fi
+    if ! command -v wg >/dev/null; then warn "All-protocol: wireguard-tools missing"; return 0; fi
+    modprobe -q wireguard 2>/dev/null
+    rpriv=$(wg_derive router "$pw")
+    vpub=$(wg pubkey <<<"$(wg_derive vps "$pw")")
+    psk=$(wg_derive psk "$pw")
+    for i in "${!WAN_IPS[@]}"; do
+        dev=wgm$i
+        if ! ip link show "$dev" >/dev/null 2>&1 && ! ip link add "$dev" type wireguard 2>/dev/null; then
+            warn "All-protocol: can't create WireGuard interfaces (kernel module missing?)"
+            return 0
+        fi
+        for p in $(wg show "$dev" peers 2>/dev/null); do
+            [[ $p == "$vpub" ]] || wg set "$dev" peer "$p" remove
+        done
+        # The mark sends this tunnel's own UDP packets out of line i (see the
+        # fwmark rules in apply_routing)
+        wg set "$dev" private-key <(echo "$rpriv") fwmark $(( WG_MARK_BASE + i )) \
+            peer "$vpub" preshared-key <(echo "$psk") endpoint "${VPS_IP}:$(( WG_PORT_BASE + i ))" \
+            allowed-ips 0.0.0.0/0 persistent-keepalive 25
+        # Outer IPv4 + UDP + WireGuard = 60 bytes; 1420 also fits PPPoE lines
+        wmtu=$(cat "/sys/class/net/${WAN_INTERFACES[i]}/mtu" 2>/dev/null || echo 1500)
+        mtu=$(( wmtu - 60 )); (( mtu > 1420 )) && mtu=1420
+        ip addr replace "${WG_NET}.$(( 4 * i + 2 ))/30" dev "$dev"
+        ip link set "$dev" mtu "$mtu" up
+        echo 2 > "/proc/sys/net/ipv4/conf/$dev/rp_filter"
+    done
+    log "All-protocol: ${#WAN_IPS[@]} WireGuard tunnel(s) to ${VPS_IP}:${WG_PORT_BASE}+, one per line"
+}
+
+###############################################################################
 # `mptcp-router apply` — routing, firewall, tuning (runs at every boot)
 ###############################################################################
 ensure_jump() { # iptables|ip6tables table chain target
@@ -421,7 +504,7 @@ apply_legacy_cleanup() {
 }
 
 apply_routing() {
-    local i t dev
+    local i t dev net
     for dev in "${WAN_INTERFACES[@]}"; do
         # Stop using a route the moment its link loses carrier
         echo 1 > "/proc/sys/net/ipv4/conf/$dev/ignore_routes_with_linkdown" 2>/dev/null
@@ -436,20 +519,48 @@ apply_routing() {
         while ip rule del priority "$t" 2>/dev/null; do :; done
         ip rule add from "${WAN_IPS[i]}" table "$t" priority "$t"
     done
-    # Everything else: specific routes from main first, then the failover
-    # table. It holds one default per line (metric = line order), the kernel
-    # skips lines without carrier and the watchdog removes lines whose
-    # upstream is dead.
+    # WireGuard tunnel i's own packets (marked) leave via line i
+    for (( i = 0; i < 8; i++ )); do
+        while ip rule del priority $(( RT_TABLE_START + 20 + i )) 2>/dev/null; do :; done
+    done
+    if (( ALL_VIA_VPS )); then
+        for i in "${!WAN_IPS[@]}"; do
+            ip rule add fwmark $(( WG_MARK_BASE + i )) lookup $(( RT_TABLE_START + i )) priority $(( RT_TABLE_START + 20 + i ))
+        done
+    fi
+    # Everything else: specific routes from main first (LAN, line subnets,
+    # VPNs...), then in all-protocol mode LAN traffic into the tunnels, then
+    # the failover table. It holds one default per line (metric = line
+    # order); the kernel skips lines without carrier and the watchdog removes
+    # lines whose upstream is dead.
     while ip rule del priority "$RULE_PRIO_MAIN" 2>/dev/null; do :; done
+    while ip rule del priority "$RULE_PRIO_LAN" 2>/dev/null; do :; done
     while ip rule del priority "$RULE_PRIO_ACTIVE" 2>/dev/null; do :; done
     ip rule add priority "$RULE_PRIO_MAIN" lookup main suppress_prefixlength 0
+    if (( ALL_VIA_VPS )); then
+        ip rule add priority "$RULE_PRIO_LAN" from "$LAN_SUBNET" lookup "$RT_TABLE_WG"
+    fi
     ip rule add priority "$RULE_PRIO_ACTIVE" lookup "$RT_TABLE_ACTIVE"
     ip route flush table "$RT_TABLE_ACTIVE" 2>/dev/null
     for i in "${!WAN_IPS[@]}"; do
         ip route replace default via "${WAN_GATEWAYS[i]}" dev "${WAN_INTERFACES[i]}" \
             metric $(( (i + 1) * 10 )) table "$RT_TABLE_ACTIVE" 2>/dev/null
     done
-    log "Routing: per-line tables ${RT_TABLE_START}-$(( RT_TABLE_START + ${#WAN_IPS[@]} - 1 )), failover table ${RT_TABLE_ACTIVE}"
+
+    ip route flush table "$RT_TABLE_WG" 2>/dev/null
+    if (( ALL_VIA_VPS )); then
+        # Private/local destinations and the VPS itself fall through to the
+        # direct path ("throw" = continue with the next rule)
+        for net in "${PRIVATE_NETS[@]}" "${WAN_SUBNETS[@]}" "${VPS_IP}/32"; do
+            ip route replace throw "$net" table "$RT_TABLE_WG" 2>/dev/null
+        done
+        # Kill switch: with no usable tunnel, LAN traffic is dropped instead of
+        # leaving with your home IP
+        ip route replace unreachable default metric 4000 table "$RT_TABLE_WG" 2>/dev/null
+        wg_set_default "${!WAN_IPS[@]}" ||
+            warn "All-protocol: tunnel route not set (tunnels missing?) — LAN traffic other than TCP is blocked"
+    fi
+    log "Routing: per-line tables ${RT_TABLE_START}-$(( RT_TABLE_START + ${#WAN_IPS[@]} - 1 )), failover table ${RT_TABLE_ACTIVE}$( (( ALL_VIA_VPS )) && echo ", tunnel table ${RT_TABLE_WG}")"
 }
 
 apply_endpoints() {
@@ -506,7 +617,21 @@ apply_firewall() {
 :MPTCP_RAW_OUT - [0:0]
 -A MPTCP_RAW_PRE -s ${VPS_IP}/32 -p tcp --sport ${SS_PORT} -j NOTRACK
 -A MPTCP_RAW_OUT -d ${VPS_IP}/32 -p tcp --dport ${SS_PORT} -j NOTRACK
-COMMIT
+"
+    if (( ALL_VIA_VPS )); then
+        r4+="-A MPTCP_RAW_PRE -s ${VPS_IP}/32 -p udp --sport ${WG_PORT_BASE}:$(( WG_PORT_BASE + 7 )) -j NOTRACK
+-A MPTCP_RAW_OUT -d ${VPS_IP}/32 -p udp --dport ${WG_PORT_BASE}:$(( WG_PORT_BASE + 7 )) -j NOTRACK
+"
+    fi
+    r4+="COMMIT
+*mangle
+:MPTCP_MSS - [0:0]
+"
+    if (( ALL_VIA_VPS )); then
+        r4+="-A MPTCP_MSS -o wgm+ -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+"
+    fi
+    r4+="COMMIT
 *nat
 :MPTCP_REDIR - [0:0]
 :MPTCP_SNAT - [0:0]
@@ -520,6 +645,11 @@ COMMIT
     r4+="-A MPTCP_REDIR -m set --match-set ${BYPASS_SET} dst -j RETURN
 -A MPTCP_REDIR -p tcp -j REDIRECT --to-ports ${REDIR_PORT}
 "
+    # Tunneled flows take their tunnel's address; the VPS NATs them again
+    if (( ALL_VIA_VPS )); then
+        r4+="-A MPTCP_SNAT -s ${lan} -o wgm+ -j MASQUERADE
+"
+    fi
     # SNAT for every line, so direct traffic keeps working on whichever line is active
     for i in "${!WAN_IPS[@]}"; do
         r4+="-A MPTCP_SNAT -s ${lan} -o ${WAN_INTERFACES[i]} -j SNAT --to-source ${WAN_IPS[i]}
@@ -536,20 +666,23 @@ COMMIT
     r4+="-A MPTCP_FWD -s ${lan} -j ACCEPT
 -A MPTCP_FWD -d ${lan} -m conntrack --ctstate RELATED,ESTABLISHED,DNAT -j ACCEPT
 "
-    # Unsolicited traffic from the internet lines into the LAN: drop
+    # Unsolicited traffic from the internet lines (or the tunnels) into the LAN: drop
     for dev in "${WAN_INTERFACES[@]}"; do
         r4+="-A MPTCP_FWD -i ${dev} -d ${lan} -j DROP
 "
     done
+    r4+="-A MPTCP_FWD -i wgm+ -d ${lan} -j DROP
+"
     r4+="COMMIT
 "
     if iptables-restore --noflush <<<"$r4"; then
         ensure_jump iptables raw PREROUTING MPTCP_RAW_PRE
         ensure_jump iptables raw OUTPUT MPTCP_RAW_OUT
+        ensure_jump iptables mangle FORWARD MPTCP_MSS
         ensure_jump iptables nat PREROUTING MPTCP_REDIR
         ensure_jump iptables nat POSTROUTING MPTCP_SNAT
         ensure_jump iptables filter FORWARD MPTCP_FWD
-        log "Firewall: LAN TCP → :${REDIR_PORT}, SNAT on ${#WAN_IPS[@]} lines$( (( BLOCK_QUIC )) && echo ', QUIC blocked')$( (( DNS_VIA_TUNNEL )) && echo ", DNS → :${DNS_PORT}")"
+        log "Firewall: LAN TCP → :${REDIR_PORT}$( (( ALL_VIA_VPS )) && echo ', everything else → tunnels'), SNAT on ${#WAN_IPS[@]} lines$( (( BLOCK_QUIC )) && echo ', QUIC blocked')$( (( DNS_VIA_TUNNEL )) && echo ", DNS → :${DNS_PORT}")"
     else
         err "iptables-restore failed — firewall rules not applied"
     fi
@@ -610,6 +743,7 @@ cmd_apply() {
     sysctl -qw net.mptcp.enabled=1 net.ipv4.ip_forward=1 >/dev/null
 
     apply_legacy_cleanup
+    apply_wireguard
     apply_routing
     apply_endpoints
     apply_firewall
@@ -656,6 +790,17 @@ wd_apply_active() {
     done
 }
 
+wd_any_tunnel_up() { local i; for i in "${!tup[@]}"; do (( tup[i] )) && return 0; done; return 1; }
+
+wd_apply_wg() {
+    # Spread new flows over healthy tunnels only. With none healthy keep them
+    # all: traffic is dropped either way, and the kill switch stays closed.
+    local i
+    local -a ok=()
+    for i in "${!tup[@]}"; do (( tup[i] )) && ok+=("$i"); done
+    if (( ${#ok[@]} )); then wg_set_default "${ok[@]}"; else wg_set_default "${!tup[@]}"; fi
+}
+
 wd_rules_present() {
     iptables -t nat -C PREROUTING -j MPTCP_REDIR 2>/dev/null && iptables -C FORWARD -j MPTCP_FWD 2>/dev/null
 }
@@ -671,17 +816,23 @@ cmd_watchdog() {
     set +e +o pipefail
     load_conf || { err "No ${CONF}"; exit 1; }
     conf_defaults
-    local n=${#WAN_IPS[@]} i tick=0 changed np primary heal_at=0
+    local n=${#WAN_IPS[@]} i tick=0 changed tchanged np primary heal_at=0
     local interval=${WATCHDOG_INTERVAL:-1} need=${WATCHDOG_MISSES:-3}
-    local -a up=() fails=() oks=() pid=()
-    for (( i = 0; i < n; i++ )); do up[i]=1; fails[i]=0; oks[i]=0; done
+    local -a up=() fails=() oks=() pid=() tup=() tfails=() toks=() tpid=()
+    for (( i = 0; i < n; i++ )); do
+        up[i]=1; fails[i]=0; oks[i]=0; tup[i]=1; tfails[i]=0; toks[i]=0
+    done
     primary=0
-    echo "watchdog: pinging ${VPS_IP} out of ${n} line(s) every ~${interval}s; a line is down after ${need} misses"
+    echo "watchdog: pinging ${VPS_IP} out of ${n} line(s)$( (( ALL_VIA_VPS )) && echo " and through ${n} tunnel(s)") every ~${interval}s; down after ${need} misses"
 
     while :; do
         for (( i = 0; i < n; i++ )); do
             ping -n -q -c 1 -W 1 -I "${WAN_IPS[i]}" "$VPS_IP" >/dev/null 2>&1 &
             pid[i]=$!
+            if (( ALL_VIA_VPS )); then
+                ping -n -q -c 1 -W 1 -I "wgm$i" "${WG_NET}.$(( 4 * i + 1 ))" >/dev/null 2>&1 &
+                tpid[i]=$!
+            fi
         done
         changed=0
         for (( i = 0; i < n; i++ )); do
@@ -702,6 +853,37 @@ cmd_watchdog() {
                 (( fails[i] >= need )) && wd_repair_line "$i"
             fi
         done
+
+        tchanged=0
+        if (( ALL_VIA_VPS )); then
+            for (( i = 0; i < n; i++ )); do
+                if wait "${tpid[i]}"; then
+                    tfails[i]=0
+                    (( toks[i] < need )) && toks[i]=$(( toks[i] + 1 ))
+                    if (( ! tup[i] && toks[i] >= need )); then
+                        tup[i]=1; tchanged=1
+                        echo "Tunnel wgm$i (${WAN_INTERFACES[i]}): back up"
+                    fi
+                else
+                    toks[i]=0
+                    (( tfails[i] < need )) && tfails[i]=$(( tfails[i] + 1 ))
+                    if (( tup[i] && tfails[i] >= need )); then
+                        tup[i]=0; tchanged=1
+                        echo "Tunnel wgm$i (${WAN_INTERFACES[i]}): DOWN"
+                        # Flows NATed to this tunnel's address can't move; drop
+                        # them so they restart on a working tunnel
+                        command -v conntrack >/dev/null &&
+                            conntrack -D --reply-dst "${WG_NET}.$(( 4 * i + 2 ))" >/dev/null 2>&1
+                    fi
+                fi
+            done
+            if (( tchanged || tick % 15 == 0 )); then
+                wd_apply_wg
+                if (( tchanged )) && ! wd_any_tunnel_up; then
+                    echo "No tunnel answers — LAN stays offline (no leak of your home IP) until the VPS is back"
+                fi
+            fi
+        fi
 
         if (( changed || tick % 15 == 0 )); then
             wd_apply_active
@@ -725,6 +907,7 @@ cmd_watchdog() {
             echo "Tunnel firewall rules missing — re-applying"
             ( MPTCP_FROM_WATCHDOG=1 cmd_apply )
             wd_apply_active
+            (( ALL_VIA_VPS )) && wd_apply_wg
             if ! wd_rules_present; then
                 echo "Re-applying didn't restore the firewall rules; next try in 5 minutes"
                 heal_at=$(( tick + 300 ))
@@ -752,7 +935,25 @@ cmd_status() {
         printf "  WAN%-2d %-12s %-16s %-12s %s tunnel subflows\n" "$(( i + 1 ))" "${WAN_INTERFACES[i]}" \
             "${WAN_IPS[i]}" "${rtt:-NO REPLY}" "$c"
     done
-    echo -e "\n${BOLD}Failover table ${RT_TABLE_ACTIVE}${NC} (lowest metric carries direct traffic + new connections):"
+    if (( ALL_VIA_VPS )); then
+        local now hs age rx tx
+        now=$(date +%s)
+        echo -e "\n${BOLD}All-protocol tunnels${NC} (UDP, ping and everything except TCP):"
+        for i in "${!WAN_IPS[@]}"; do
+            rtt=$(ping -n -q -c 3 -i 0.2 -W 1 -I "wgm$i" "${WG_NET}.$(( 4 * i + 1 ))" 2>/dev/null |
+                  awk -F/ '/^(rtt|round-trip)/ {printf "%.1f ms", $5}')
+            hs=$(wg show "wgm$i" latest-handshakes 2>/dev/null | awk '{print $2; exit}')
+            if [[ -n $hs && $hs != 0 ]]; then age="handshake $(( now - hs ))s ago"; else age="no handshake yet"; fi
+            read -r rx tx < <(wg show "wgm$i" transfer 2>/dev/null | awk '{print $2, $3; exit}')
+            printf "  wgm%-2d %-12s weight %-4s %-12s %-24s ↓%s ↑%s\n" "$i" "${WAN_INTERFACES[i]}" \
+                "$(wg_weight "$i")" "${rtt:-NO REPLY}" "$age" \
+                "$(numfmt --to=iec "${rx:-0}" 2>/dev/null || echo "${rx:-0}")" \
+                "$(numfmt --to=iec "${tx:-0}" 2>/dev/null || echo "${tx:-0}")"
+        done
+        echo -e "\n${BOLD}Tunnel table ${RT_TABLE_WG}${NC} (each new LAN flow is hashed to one tunnel):"
+        ip route show table "$RT_TABLE_WG" 2>/dev/null | grep -v '^throw' | sed 's/^/  /'
+    fi
+    echo -e "\n${BOLD}Failover table ${RT_TABLE_ACTIVE}${NC} (lowest metric = the line in use for direct traffic + new TCP-tunnel connections):"
     ip route show table "$RT_TABLE_ACTIVE" 2>/dev/null | sed 's/^/  /'
     echo -e "\n${BOLD}MPTCP endpoints:${NC}"
     ip mptcp endpoint show 2>/dev/null | sed 's/^/  /'
@@ -770,9 +971,9 @@ cmd_status() {
 configure() {
     local adv=0 i j dev cidr si list d_ip d_gw d_net lan_cidr saved_pw="" label=""
     local saved_lan_if=$LAN_IF lan_guess=$LAN_IF wan_guess
-    local -a cands=() g=() new_ifs=() n_ips=() n_gws=() n_nets=()
+    local -a cands=() g=() new_ifs=() n_ips=() n_gws=() n_nets=() n_speeds=() d_speeds=()
     local -a s_ifs=("${WAN_INTERFACES[@]}") s_ips=("${WAN_IPS[@]}")
-    local -a s_gws=("${WAN_GATEWAYS[@]}") s_nets=("${WAN_SUBNETS[@]}")
+    local -a s_gws=("${WAN_GATEWAYS[@]}") s_nets=("${WAN_SUBNETS[@]}") s_speeds=("${WAN_SPEEDS[@]}")
 
     banner "Settings"
     if [[ -r $CONF ]] && (( ! ASSUME_YES )); then
@@ -809,7 +1010,7 @@ configure() {
 
     # ── WAN lines ──
     hint "\nPut your lowest-latency, most reliable line first. WAN1 carries the first"
-    hint "subflow of every new connection, plus DNS, games and calls (they skip the tunnel)."
+    hint "subflow of every new connection (and, unless everything goes via the VPS, DNS, games and calls)."
     wan_guess="${s_ifs[*]}"
     if [[ -z $wan_guess ]]; then
         for dev in "${cands[@]}"; do
@@ -824,8 +1025,10 @@ configure() {
         for j in "${!s_ifs[@]}"; do
             if [[ ${s_ifs[j]} == "$dev" ]]; then si=$j; fi
         done
+        d_speeds[i]=1000
         if [[ -n $si ]]; then
             d_ip=${s_ips[si]}; d_gw=${s_gws[si]}; d_net=${s_nets[si]}
+            if [[ -n ${s_speeds[si]:-} ]]; then d_speeds[i]=${s_speeds[si]}; fi
         else
             cidr=$(iface_cidr "$dev") || cidr=""
             d_ip=${cidr%/*}; d_net=""
@@ -843,30 +1046,56 @@ configure() {
 
     # ── Options ──
     (( ASSUME_YES )) || banner "Options"
-    hint "QUIC (HTTP/3) runs over UDP, so it skips the tunnel and uses WAN1 alone —"
-    hint "that's most YouTube/Google/Cloudflare traffic. Blocking it makes browsers use TCP, which gets bonded."
+    hint "All-protocol mode: besides TCP, everything else (UDP, ping, games, calls, VPN apps)"
+    hint "also leaves through the VPS, over one WireGuard tunnel per line. Every device then"
+    hint "shows the VPS's IP for every protocol. Separate UDP flows spread over all lines (one"
+    hint "flow stays on one line). Games and calls get the VPS's extra latency. If the VPS is"
+    hint "unreachable the LAN goes offline instead of leaking your home IP."
+    hint "Needs this version of vps.sh on the VPS, with UDP ${WG_PORT_BASE}-$(( WG_PORT_BASE + 7 )) open."
+    ask_yn ALL_VIA_VPS "Send ALL traffic through the VPS?" "$ALL_VIA_VPS"
+    WAN_SPEEDS=()
+    if (( ALL_VIA_VPS )); then
+        hint "\nLine download speeds decide how many UDP flows each line gets (only the ratio matters)."
+        for i in "${!WAN_INTERFACES[@]}"; do
+            ask "n_speeds[$i]" "WAN$(( i + 1 )) (${WAN_INTERFACES[i]}) download speed in Mbit/s" "${d_speeds[i]}" is_speed
+            n_speeds[i]=$(( 10#${n_speeds[i]} ))
+        done
+        WAN_SPEEDS=("${n_speeds[@]}")
+        hint "\nQUIC (HTTP/3) is UDP: it now exits at the VPS too, but one QUIC download stays on"
+        hint "one line. Blocking it makes browsers use TCP, which spreads one download over all lines."
+    else
+        hint "\nQUIC (HTTP/3) runs over UDP, so it skips the tunnel and uses WAN1 alone —"
+        hint "that's most YouTube/Google/Cloudflare traffic. Blocking it makes browsers use TCP, which gets bonded."
+    fi
     ask_yn BLOCK_QUIC "Block QUIC (UDP 443) from the LAN?" "$BLOCK_QUIC"
-    hint "\nThe tunnel carries IPv4 only. Any IPv6 your devices have would skip it."
+    hint "\nThe tunnels carry IPv4 only. Any IPv6 your devices have would skip them."
     ask_yn BLOCK_IPV6 "Reject IPv6 from the LAN so devices use IPv4?" "$BLOCK_IPV6"
-    hint "\nYour traffic exits at the VPS, but DNS answers are picked for your home line,"
-    hint "so CDNs can hand out servers that are far from the VPS. Tunneled DNS fixes that"
-    hint "and keeps DNS up if WAN1 dies. Queries to this router itself are left alone."
-    ask_yn DNS_VIA_TUNNEL "Send LAN DNS through the tunnel?" "$DNS_VIA_TUNNEL"
-    hint "\nWAN1 also carries games and calls. During a big download it fills up and adds lag."
+    if (( ALL_VIA_VPS )); then
+        DNS_VIA_TUNNEL=0   # DNS already goes through the tunnels
+    else
+        hint "\nYour traffic exits at the VPS, but DNS answers are picked for your home line,"
+        hint "so CDNs can hand out servers that are far from the VPS. Tunneled DNS fixes that"
+        hint "and keeps DNS up if WAN1 dies. Queries to this router itself are left alone."
+        ask_yn DNS_VIA_TUNNEL "Send LAN DNS through the tunnel?" "$DNS_VIA_TUNNEL"
+    fi
+    hint "\nDuring a big download WAN1's queue fills up and adds lag to everything on it."
     hint "CAKE shaping (at 95% of the speed you enter) prevents that; it costs CPU above ~1 Gbit/s."
     ask CAKE_WAN1 "WAN1 speed for latency shaping as DOWN/UP Mbit/s (e.g. 1000/500), or 'off'" "$CAKE_WAN1" is_cake
     hint ""
-    ask_yn adv "Change advanced settings (cipher, local ports, DNS upstream, routing tables)?" 0
+    ask_yn adv "Change advanced settings (cipher, ports, DNS upstream, routing tables)?" 0
     if (( adv )); then
         ask SS_METHOD "Cipher (same as the VPS: ${SS_METHODS[*]})" "$SS_METHOD" is_method
         ask REDIR_PORT "Local port for redirected TCP" "$REDIR_PORT" is_port
         ask DNS_PORT "Local port for tunneled DNS" "$DNS_PORT" is_port
         ask DNS_UPSTREAM "DNS server queried from the VPS" "$DNS_UPSTREAM" is_ipv4
+        ask WG_PORT_BASE "First WireGuard port on the VPS (same as in vps.sh)" "$WG_PORT_BASE" is_wg_base
         ask RT_TABLE_START "First per-line routing table number" "$RT_TABLE_START" is_table
         ask RT_TABLE_ACTIVE "Failover routing table number" "$RT_TABLE_ACTIVE" is_table
+        ask RT_TABLE_WG "Tunnel routing table number" "$RT_TABLE_WG" is_table
     fi
-    REDIR_PORT=$(( 10#$REDIR_PORT )); DNS_PORT=$(( 10#$DNS_PORT ))
+    REDIR_PORT=$(( 10#$REDIR_PORT )); DNS_PORT=$(( 10#$DNS_PORT )); WG_PORT_BASE=$(( 10#$WG_PORT_BASE ))
     RT_TABLE_START=$(( 10#$RT_TABLE_START )); RT_TABLE_ACTIVE=$(( 10#$RT_TABLE_ACTIVE ))
+    RT_TABLE_WG=$(( 10#$RT_TABLE_WG ))
 }
 
 validate_config() {
@@ -889,6 +1118,9 @@ validate_config() {
     if (( RT_TABLE_ACTIVE >= RT_TABLE_START && RT_TABLE_ACTIVE < RT_TABLE_START + n )); then
         err "Failover table ${RT_TABLE_ACTIVE} overlaps the per-line tables ${RT_TABLE_START}-$(( RT_TABLE_START + n - 1 ))"; bad=1
     fi
+    if (( RT_TABLE_WG == RT_TABLE_ACTIVE || (RT_TABLE_WG >= RT_TABLE_START && RT_TABLE_WG < RT_TABLE_START + n) )); then
+        err "Tunnel table ${RT_TABLE_WG} overlaps another routing table"; bad=1
+    fi
     if (( RT_TABLE_START + n - 1 > 252 )); then err "Per-line tables would go past 252"; bad=1; fi
     if (( REDIR_PORT == DNS_PORT )); then err "Redirect port and DNS port must differ"; bad=1; fi
     if (( n == 1 )); then warn "Only one WAN line: the tunnel works, but there is nothing to bond"; fi
@@ -904,8 +1136,14 @@ show_plan() {
         printf "  %-6s %-12s %-16s %-19s gw %s\n" "WAN$(( i + 1 ))" "${WAN_INTERFACES[i]}" \
             "${WAN_IPS[i]}" "${WAN_SUBNETS[i]}" "${WAN_GATEWAYS[i]}"
     done
+    if (( ALL_VIA_VPS )); then
+        printf "  All traffic via VPS: yes — UDP/other flows shared by speed: %s Mbit/s\n" "$(IFS=/; echo "${WAN_SPEEDS[*]}")"
+    else
+        printf "  All traffic via VPS: no — only TCP is tunneled\n"
+    fi
     printf "  QUIC blocked: %s   IPv6 rejected: %s   DNS via tunnel: %s   WAN1 shaping: %s\n" \
-        "$(yesno "$BLOCK_QUIC")" "$(yesno "$BLOCK_IPV6")" "$(yesno "$DNS_VIA_TUNNEL")" "$CAKE_WAN1"
+        "$(yesno "$BLOCK_QUIC")" "$(yesno "$BLOCK_IPV6")" \
+        "$( (( ALL_VIA_VPS )) && echo 'yes (all-protocol)' || yesno "$DNS_VIA_TUNNEL")" "$CAKE_WAN1"
 }
 
 write_sysctl() {
@@ -925,6 +1163,8 @@ net.ipv4.conf.all.ignore_routes_with_linkdown=1
 net.ipv4.conf.default.ignore_routes_with_linkdown=1
 # Keep sslocal's ports out of the ephemeral range (else a restart can fail)
 net.ipv4.ip_local_reserved_ports=${REDIR_PORT},${DNS_PORT}
+# All-protocol tunnels: pick a tunnel per flow (addresses + ports), not per host
+net.ipv4.fib_multipath_hash_policy=1
 
 # ── Buffers: 64 MiB per socket covers ~5 Gbit/s at 100 ms ──
 net.core.rmem_max=67108864
@@ -1099,7 +1339,10 @@ setup_ufw() {
         # Tunnel replies skip conntrack, so UFW has to allow them statelessly
         ufw allow proto tcp from "$VPS_IP" port "$SS_PORT" to any >/dev/null
         ufw allow proto udp from "$VPS_IP" port "$SS_PORT" to any >/dev/null
-        log "UFW: allowed the LAN and tunnel replies from ${VPS_IP}:${SS_PORT}"
+        if (( ALL_VIA_VPS )); then
+            ufw allow proto udp from "$VPS_IP" port "${WG_PORT_BASE}:$(( WG_PORT_BASE + 7 ))" to any >/dev/null
+        fi
+        log "UFW: allowed the LAN and tunnel replies from ${VPS_IP}"
     fi
 }
 
@@ -1122,6 +1365,37 @@ start_sslocal() {
     err "sslocal-mptcp failed to start:"
     journalctl -u sslocal-mptcp -n 20 --no-pager || true
     exit 1
+}
+
+# All-protocol mode drops LAN traffic when no tunnel works (kill switch). If
+# the VPS side isn't set up, that would leave the LAN without UDP/DNS, so
+# check right away and offer to turn the mode off.
+verify_tunnels() {
+    (( ALL_VIA_VPS )) || return 0
+    local t i off=1
+    for t in 1 2 3 4 5 6 7 8 9 10; do
+        for i in "${!WAN_IPS[@]}"; do
+            if ping -n -q -c 1 -W 1 -I "wgm$i" "${WG_NET}.$(( 4 * i + 1 ))" >/dev/null 2>&1; then
+                log "All-protocol tunnels answer (checked wgm$i)"
+                return 0
+            fi
+        done
+        sleep 1
+    done
+    err "No all-protocol tunnel answers. On the VPS: run this version of vps.sh with the"
+    err "all-protocol tunnel enabled, and open UDP ${WG_PORT_BASE}-$(( WG_PORT_BASE + 7 )) in your provider's firewall."
+    if (( ASSUME_YES )); then
+        warn "Turning all-protocol mode off so the LAN keeps UDP/DNS. Re-run router.sh once the VPS is ready."
+    else
+        ask_yn off "Turn all-protocol mode off for now (otherwise UDP and DNS stay blocked)?" 1
+    fi
+    if (( off )); then
+        ALL_VIA_VPS=0
+        save_conf
+        ( cmd_apply ) >/dev/null
+        systemctl restart mptcp-watchdog
+        warn "All-protocol mode is off; only TCP goes through the VPS"
+    fi
 }
 
 persist_rules() {
@@ -1160,7 +1434,7 @@ cmd_install() {
     save_conf
 
     banner "Packages"
-    install_pkgs iproute2 iputils-ping curl jq openssl iptables ipset ethtool sysstat conntrack xz-utils iperf3
+    install_pkgs iproute2 iputils-ping curl jq openssl iptables ipset ethtool sysstat conntrack xz-utils iperf3 wireguard-tools
 
     banner "shadowsocks-rust"
     if [[ -x /usr/local/bin/sslocal ]] && /usr/local/bin/sslocal --version &>/dev/null; then
@@ -1188,6 +1462,7 @@ cmd_install() {
     start_sslocal
     systemctl restart mptcp-watchdog
     log "mptcp-watchdog is running (failover in ~3–6 s when a line dies)"
+    verify_tunnels
     persist_rules
 
     banner "VM health"
@@ -1200,6 +1475,9 @@ cmd_install() {
     banner "Router ready ✅"
     echo -e "${BOLD}┌─────────────────────────────────────────────────────────────${NC}"
     echo -e "${BOLD}│${NC}  1. From a LAN device: ${CYAN}curl ifconfig.me${NC} → should print ${VPS_IP}"
+    if (( ALL_VIA_VPS )); then
+        echo -e "${BOLD}│${NC}     UDP too: ${CYAN}nslookup myip.opendns.com resolver1.opendns.com${NC} → ${VPS_IP}"
+    fi
     echo -e "${BOLD}│${NC}  2. Health, routes, subflows: ${CYAN}sudo mptcp-router status${NC}"
     echo -e "${BOLD}│${NC}  3. Re-apply everything:      ${CYAN}sudo mptcp-router apply${NC}"
     echo -e "${BOLD}│${NC}  4. Change settings:          ${CYAN}sudo bash router.sh${NC}"
